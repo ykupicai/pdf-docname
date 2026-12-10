@@ -1,0 +1,4 @@
+anthropic
+pdfplumber
+pillow
+pywin32
