@@ -1,2 +1,4 @@
 __pycache__/
+relay/relay.env
+LOCAL_NOTES.md
 *.pyc

@@ -410,86 +410,142 @@ def parse_json_response(resp):
     return json.loads(match.group(0))
 
 
-def extract_name_with_claude_text(pdf_text):
+CONFIG_FILE = os.path.join(CACHE_DIR, "config.json")
+RELAY_TIMEOUT = 150
+RETRY_DELAYS = (2, 4, 8)
+
+
+def build_content(kind, text=None, image_b64=None, media_type=None):
+    """依辨識種類組出送給 Claude 的 content（文字或影像）。"""
+    if kind == "text":
+        return (
+            PROMPT
+            + "\n\n以下是 PDF 文字內容，請依同一規則回傳 JSON：\n"
+            + (text or "")[:8000]
+        )
+    return [
+        {
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": image_b64},
+        },
+        {"type": "text", "text": PROMPT},
+    ]
+
+
+def call_claude(content):
+    """直接呼叫 Anthropic API（需要 ANTHROPIC_API_KEY），回傳解析後的 dict。
+    遇到過載／限流／暫時性錯誤時退避重試。"""
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("尚未設定 ANTHROPIC_API_KEY，無法辨識日期與主旨摘要")
-
     try:
         import anthropic
     except Exception as exc:
         raise RuntimeError("尚未安裝 anthropic 套件，無法辨識 PDF") from exc
 
+    import time
+
     client = anthropic.Anthropic()
-    text_prompt = (
-        PROMPT
-        + "\n\n以下是 PDF 文字內容，請依同一規則回傳 JSON：\n"
-        + pdf_text[:8000]
-    )
     kwargs = {
         "model": DEFAULT_MODEL,
         "max_tokens": 1024,
-        "messages": [{"role": "user", "content": text_prompt}],
+        "messages": [{"role": "user", "content": content}],
     }
-    try:
-        resp = client.messages.create(
-            output_config={"format": {"type": "json_schema", "schema": RESULT_SCHEMA}},
-            **kwargs,
-        )
-    except TypeError:
-        resp = client.messages.create(**kwargs)
+    retryable = (
+        anthropic.RateLimitError,
+        anthropic.InternalServerError,
+        anthropic.APIConnectionError,
+    )
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            try:
+                resp = client.messages.create(
+                    output_config={"format": {"type": "json_schema", "schema": RESULT_SCHEMA}},
+                    **kwargs,
+                )
+            except TypeError:
+                resp = client.messages.create(**kwargs)
+            return parse_json_response(resp)
+        except retryable:
+            if attempt >= len(RETRY_DELAYS):
+                raise
+            time.sleep(RETRY_DELAYS[attempt])
 
-    data = parse_json_response(resp)
+
+def get_relay_config():
+    """回傳 (中繼網址, 存取碼)。環境變數優先，其次 %LOCALAPPDATA%\\RightClickDocNumber\\config.json。"""
+    url = os.environ.get("DOCNO_RELAY_URL", "").strip()
+    token = os.environ.get("DOCNO_RELAY_TOKEN", "").strip()
+    if not url:
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            url = str(cfg.get("relay_url", "")).strip()
+            token = token or str(cfg.get("relay_token", "")).strip()
+        except Exception:
+            pass
+    return url.rstrip("/"), token
+
+
+def call_relay(url, token, kind, text=None, image_b64=None, media_type=None):
+    """把辨識請求送到公司內部中繼服務（由它持有金鑰），回傳解析後的 dict。"""
+    import urllib.error
+    import urllib.request
+
+    body = {"kind": kind}
+    if kind == "text":
+        body["text"] = (text or "")[:8000]
+    else:
+        body["image_b64"] = image_b64
+        body["media_type"] = media_type
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token:
+        headers["X-Docname-Token"] = token
+    req = urllib.request.Request(
+        url + "/v1/recognize",
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=RELAY_TIMEOUT) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("data", {})
+    except urllib.error.HTTPError as exc:
+        try:
+            msg = json.loads(exc.read().decode("utf-8")).get("error", "")
+        except Exception:
+            msg = ""
+        raise RuntimeError(f"辨識中繼服務回應錯誤（{exc.code}）：{msg or exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(
+            "連不到公司的辨識中繼服務，請確認已連上公司網路或 VPN。\n" + str(exc)
+        ) from exc
+
+
+def recognize(kind, text=None, image_b64=None, media_type=None):
+    """有設定中繼服務就走中繼，否則用本機 ANTHROPIC_API_KEY 直連。"""
+    url, token = get_relay_config()
+    if url:
+        return call_relay(url, token, kind, text, image_b64, media_type)
+    return call_claude(build_content(kind, text, image_b64, media_type))
+
+
+def name_from_data(data):
     if data.get("confident") is False:
         return ""
     return build_name(data)
 
 
+def extract_name_with_claude_text(pdf_text):
+    return name_from_data(recognize("text", text=pdf_text))
+
+
 def extract_name_with_claude_image(pdf_path):
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise RuntimeError("尚未設定 ANTHROPIC_API_KEY，無法辨識日期與主旨摘要")
-
-    try:
-        import anthropic
-    except Exception as exc:
-        raise RuntimeError("尚未安裝 anthropic 套件，無法辨識 PDF") from exc
-
     if is_image_file(pdf_path):
         raw, media_type = load_image_jpeg(pdf_path), "image/jpeg"
     else:
         raw, media_type = render_first_page_png(pdf_path), "image/png"
     b64 = base64.standard_b64encode(raw).decode("utf-8")
-    client = anthropic.Anthropic()
-    kwargs = {
-        "model": DEFAULT_MODEL,
-        "max_tokens": 1024,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": media_type,
-                        "data": b64,
-                    },
-                },
-                {"type": "text", "text": PROMPT},
-            ],
-        }],
-    }
-
-    try:
-        resp = client.messages.create(
-            output_config={"format": {"type": "json_schema", "schema": RESULT_SCHEMA}},
-            **kwargs,
-        )
-    except TypeError:
-        resp = client.messages.create(**kwargs)
-
-    data = parse_json_response(resp)
-    if data.get("confident") is False:
-        return ""
-    return build_name(data)
+    return name_from_data(recognize("image", image_b64=b64, media_type=media_type))
 
 
 def main(argv):
