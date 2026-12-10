@@ -26,7 +26,7 @@ curl http://<主機位址>:8002/health
 # {"ok": true, "model": "...", "key_configured": true, "token_required": false}
 ```
 
-- 換金鑰：修改 `relay.env` 後執行 `docker restart docname-relay`。
+- 換金鑰：金鑰請用隱藏輸入的方式寫入（例如 `relay\set_key.ps1 -Path <relay.env 路徑>`），不要用編輯器貼上，也不要讓金鑰出現在畫面或對話裡。Docker 只在**建立容器時**讀取 `relay.env`，所以改完要 `docker rm -f docname-relay` 後重新 `docker run`；只 `docker restart` 不會讀到新內容。
 - 看記錄：`docker logs -f docname-relay`（只記來源位址、種類、大小、耗時，不記內容與金鑰）。
 - 更新程式：重新 `docker build`，再 `docker rm -f docname-relay` 後重跑上面的 `docker run`。
 
